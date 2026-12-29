@@ -211,48 +211,82 @@ namespace Term {
 
 namespace Tools {
 
-	string replace_ascii_control(string str, const char replacement) {
-		if (str.empty())
-			return str;
-		const char* str_data = &str.data()[0];
-		size_t w_len = 1 + std::mbstowcs(nullptr, str_data, 0);
-		if (w_len <= 1)	{
-			std::ranges::for_each(str, [&replacement](char& c) { if (c < 0x20) c = replacement; });
-			return str;
+	namespace {
+		//* Decode one UTF-8 code point starting at pos, advancing pos by 1..4 bytes.
+		//* Any ill-formed or truncated byte sequence advances by 1 byte and returns U+FFFD.
+		uint32_t decode_utf8_codepoint(const std::string_view str, size_t& pos) noexcept {
+			const size_t n = str.size();
+			const unsigned char b0 = static_cast<unsigned char>(str[pos]);
+			if (b0 < 0x80) {
+				pos += 1;
+				return b0;
+			}
+			if (b0 >= 0xC2 and b0 <= 0xDF) {
+				if (pos + 1 < n) {
+					const unsigned char b1 = static_cast<unsigned char>(str[pos + 1]);
+					if ((b1 & 0xC0) == 0x80) {
+						pos += 2;
+						return (static_cast<uint32_t>(b0 & 0x1F) << 6)
+							| static_cast<uint32_t>(b1 & 0x3F);
+					}
+				}
+			}
+			else if (b0 >= 0xE0 and b0 <= 0xEF) {
+				if (pos + 2 < n) {
+					const unsigned char b1 = static_cast<unsigned char>(str[pos + 1]);
+					const unsigned char b2 = static_cast<unsigned char>(str[pos + 2]);
+					if ((b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80
+						and not (b0 == 0xE0 and b1 < 0xA0)
+						and not (b0 == 0xED and b1 >= 0xA0)) {
+						pos += 3;
+						return (static_cast<uint32_t>(b0 & 0x0F) << 12)
+							| (static_cast<uint32_t>(b1 & 0x3F) << 6)
+							| static_cast<uint32_t>(b2 & 0x3F);
+					}
+				}
+			}
+			else if (b0 >= 0xF0 and b0 <= 0xF4) {
+				if (pos + 3 < n) {
+					const unsigned char b1 = static_cast<unsigned char>(str[pos + 1]);
+					const unsigned char b2 = static_cast<unsigned char>(str[pos + 2]);
+					const unsigned char b3 = static_cast<unsigned char>(str[pos + 3]);
+					if ((b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80
+						and not (b0 == 0xF0 and b1 < 0x90)
+						and not (b0 == 0xF4 and b1 >= 0x90)) {
+						pos += 4;
+						return (static_cast<uint32_t>(b0 & 0x07) << 18)
+							| (static_cast<uint32_t>(b1 & 0x3F) << 12)
+							| (static_cast<uint32_t>(b2 & 0x3F) << 6)
+							| static_cast<uint32_t>(b3 & 0x3F);
+					}
+				}
+			}
+			pos += 1;
+			return 0xFFFDu;
 		}
-		vector<wchar_t> w_str(w_len);
-		std::mbstowcs(&w_str[0], str_data, w_len);
-		for (size_t i = 0; i < w_str.size() - 1; i++) {
-			if (widechar_wcwidth(w_str[i]) > 1)
-				continue;
-			if (w_str[i] < 0x20)
-				w_str[i] = replacement;
-		}
-		size_t bytes = std::wcstombs(nullptr, w_str.data(), 0);
-		if (bytes == static_cast<size_t>(-1))
-			return str;
-		str.resize(bytes);
-		std::wcstombs(&str[0], &w_str[0], bytes);
 
+		//* Terminal display width of one Unicode code point (0, 1, or 2 columns).
+		size_t utf8_codepoint_width(const uint32_t cp) noexcept {
+			if (cp < 0x80)
+				return (cp >= 0x20 and cp <= 0x7E) ? 1 : 0;
+			return static_cast<size_t>(widechar_wcwidth(cp));
+		}
+	}
+
+	string replace_ascii_control(string str, const char replacement) {
+		for (char& c : str) {
+			if (static_cast<unsigned char>(c) < 0x20)
+				c = replacement;
+		}
 		return str;
 	}
 
 	size_t wide_ulen(const std::string_view str) {
-		if (str.empty())
-			return 0;
-		unsigned int chars = 0;
-
-		const char* str_data = &str.data()[0];
-			size_t w_len = 1 + std::mbstowcs(nullptr, str_data, 0);
-		if (w_len <= 1)
-			return ulen(str);
-		vector<wchar_t> w_str(w_len);
-		std::mbstowcs(&w_str[0], str_data, w_len);
-
-		for (auto c : w_str) {
-			chars += widechar_wcwidth(c);
+		size_t chars = 0;
+		size_t pos = 0;
+		while (pos < str.size()) {
+			chars += utf8_codepoint_width(decode_utf8_codepoint(str, pos));
 		}
-
 		return chars;
 	}
 
@@ -271,20 +305,17 @@ namespace Tools {
 			return "";
 
 		if (wide) {
-			const char* str_data = &str.data()[0];
-			size_t w_len = 1 + std::mbstowcs(nullptr, str_data, 0);
-			if (w_len <= 1)
-				return uresize(str, len, false);
-			vector<wchar_t> w_str(w_len);
-			std::mbstowcs(&w_str[0], str_data, w_len);
-
-			while (wide_ulen(w_str) > len) w_str.pop_back();
-
-			string n_str;
-			n_str.resize(w_str.size());
-			std::wcstombs(&n_str[0], &w_str[0], w_str.size());
-
-			return n_str;
+			size_t width = 0;
+			size_t pos = 0;
+			while (pos < str.size()) {
+				const size_t char_start = pos;
+				const size_t char_width = utf8_codepoint_width(decode_utf8_codepoint(str, pos));
+				if (char_width > len - width) {
+					str.resize(char_start);
+					break;
+				}
+				width += char_width;
+			}
 		}
 		else {
 			for (size_t x = 0, i = 0; i < str.size(); i++) {

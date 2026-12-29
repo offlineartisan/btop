@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <clocale>
 #include <iostream>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -174,3 +177,104 @@ INSTANTIATE_TEST_SUITE_P(
 		FloatingHumanizerTest,
 		testing::ValuesIn(humanizer_rounding_cases)
 );
+
+namespace {
+
+class ScopedLocale {
+	std::string saved;
+public:
+	explicit ScopedLocale(const char* loc) {
+		if (const char* cur = std::setlocale(LC_ALL, nullptr); cur != nullptr)
+			saved = cur;
+		std::setlocale(LC_ALL, loc);
+	}
+	~ScopedLocale() {
+		if (not saved.empty())
+			std::setlocale(LC_ALL, saved.c_str());
+	}
+};
+
+} // namespace
+
+TEST(tools, replace_ascii_control_preserves_utf8_and_invalid_bytes) {
+	// Must behave identically in both "C" locale and UTF-8 locale
+	for (const char* loc : {"C", "C.UTF-8"}) {
+		ScopedLocale guard(loc);
+		// Valid UTF-8 with ASCII control characters
+		EXPECT_EQ(Tools::replace_ascii_control("日本\t語\n", ' '), "日本 語 ");
+		EXPECT_EQ(Tools::replace_ascii_control("a\x01\x1F\x20\x7E\x7F", '?'), "a??\x20\x7E\x7F");
+		// Invalid UTF-8 byte 0xFF must not cause signed-char corruption of preceding UTF-8 bytes
+		const std::string invalid_utf8 = "caf\xC3\xA9\xFF\x07ok";
+		EXPECT_EQ(Tools::replace_ascii_control(invalid_utf8, ' '), "caf\xC3\xA9\xFF ok");
+		// Embedded NUL byte is an ASCII control (< 0x20) and must not truncate the string
+		const std::string with_nul("foo\0bar", 7);
+		EXPECT_EQ(Tools::replace_ascii_control(with_nul, ' '), "foo bar");
+		// Empty input
+		EXPECT_EQ(Tools::replace_ascii_control("", ' '), "");
+	}
+}
+
+TEST(tools, wide_ulen_handles_non_nul_string_view_and_utf8) {
+	for (const char* loc : {"C", "C.UTF-8"}) {
+		ScopedLocale guard(loc);
+		// Non-NUL-terminated string_view subslice must not read past str.size()
+		const std::string backing = "hello world";
+		const std::string_view slice(backing.data(), 5);
+		EXPECT_EQ(Tools::wide_ulen(slice), 5U);
+
+		// Non-NUL heap buffer (ASan catches any over-read past end)
+		std::vector<char> heap_buf = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+		EXPECT_EQ(Tools::wide_ulen(std::string_view(heap_buf.data(), heap_buf.size())), 8U);
+
+		// CJK (width 2 each), emoji (width 2), combining mark (width 0), controls/DEL (width 0)
+		EXPECT_EQ(Tools::wide_ulen(""), 0U);
+		EXPECT_EQ(Tools::wide_ulen("日本語"), 6U);
+		EXPECT_EQ(Tools::wide_ulen("a😀b"), 4U);
+		EXPECT_EQ(Tools::wide_ulen("e\xCC\x81x"), 2U);
+		EXPECT_EQ(Tools::wide_ulen(std::string_view("a\0b\x1F\x7F", 5)), 2U);
+
+		// UTF-8 boundary and malformed sequences (overlong, surrogate, >U+10FFFF, truncated)
+		EXPECT_EQ(Tools::wide_ulen("\xE0\xA0\x80"), 1U);            // valid U+0800
+		EXPECT_EQ(Tools::wide_ulen("\xE0\x9F\xBF"), 3U);            // overlong 3-byte -> 3 invalid bytes
+		EXPECT_EQ(Tools::wide_ulen("\xED\xA0\x80"), 3U);            // UTF-16 surrogate U+D800 -> 3 invalid bytes
+		EXPECT_EQ(Tools::wide_ulen("\xF0\x90\x80\x80"), 1U);        // valid U+10000
+		EXPECT_EQ(Tools::wide_ulen("\xF0\x8F\xBF\xBF"), 4U);        // overlong 4-byte -> 4 invalid bytes
+		EXPECT_EQ(Tools::wide_ulen("\xF4\x8F\xBF\xBF"), 0U);        // valid noncharacter U+10FFFF (width 0)
+		EXPECT_EQ(Tools::wide_ulen("\xF4\x90\x80\x80"), 4U);        // >U+10FFFF -> 4 invalid bytes
+		EXPECT_EQ(Tools::wide_ulen("\xC0\xAF"), 2U);                // overlong 2-byte -> 2 invalid bytes
+		EXPECT_EQ(Tools::wide_ulen("\xE6\x97"), 2U);                // truncated 3-byte
+		EXPECT_EQ(Tools::wide_ulen("日\xFF本"), 5U);                 // mixed valid CJK + invalid byte
+	}
+}
+
+TEST(tools, uresize_wide_preserves_multibyte_utf8_and_boundaries) {
+	for (const char* loc : {"C", "C.UTF-8"}) {
+		ScopedLocale guard(loc);
+		// Multi-byte CJK truncation and exact fit (previously truncated output and wrote trailing NULs)
+		EXPECT_EQ(Tools::uresize("日本語", 4, true), "日本");
+		EXPECT_EQ(Tools::uresize("日本語", 3, true), "日");
+		EXPECT_EQ(Tools::uresize("日本", 4, true), "日本");
+		EXPECT_EQ(Tools::uresize("a日", 3, true), "a日");
+		EXPECT_EQ(Tools::uresize("a日", 2, true), "a");
+		// Width-2 char resized to 1 column must return empty without crashing on empty buffer
+		EXPECT_EQ(Tools::uresize("日", 1, true), "");
+		EXPECT_EQ(Tools::uresize("日", 0, true), "");
+		EXPECT_EQ(Tools::uresize("", 5, true), "");
+		// 4-byte emoji
+		EXPECT_EQ(Tools::uresize("😀😀", 2, true), "😀");
+		EXPECT_EQ(Tools::uresize("😀😀", 3, true), "😀");
+		EXPECT_EQ(Tools::uresize("😀😀", 4, true), "😀😀");
+		// Pure ASCII must not gain trailing NUL bytes
+		const std::string ascii_res = Tools::uresize("abc", 5, true);
+		EXPECT_EQ(ascii_res, "abc");
+		EXPECT_EQ(ascii_res.size(), 3U);
+		EXPECT_EQ(Tools::uresize("abcdef", 3, true), "abc");
+		// Zero-width combining mark at the exact column boundary is preserved
+		EXPECT_EQ(Tools::uresize("e\xCC\x81x", 1, true), "e\xCC\x81");
+		// Invalid UTF-8 recovery does not drop preceding wide widths
+		EXPECT_EQ(Tools::uresize("日\xFF本", 3, true), "日\xFF");
+		EXPECT_EQ(Tools::uresize("日\xFF本", 4, true), "日\xFF");
+		// wide=false path unchanged
+		EXPECT_EQ(Tools::uresize("日本語", 2, false), "日本");
+	}
+}
