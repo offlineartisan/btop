@@ -3,6 +3,7 @@
 #include <array>
 #include <clocale>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -277,4 +278,41 @@ TEST(tools, uresize_wide_preserves_multibyte_utf8_and_boundaries) {
 		// wide=false path unchanged
 		EXPECT_EQ(Tools::uresize("日本語", 2, false), "日本");
 	}
+}
+
+TEST(tools, wide_ascii_swar_boundaries) {
+	// Test every lane 0..7 in an 8-byte word across control, printable, DEL, and high-bit boundaries
+	const std::array<unsigned char, 7> boundary_bytes = {0x00, 0x1F, 0x20, 0x7E, 0x7F, 0x80, 0xFF};
+	for (size_t lane = 0; lane < 8; ++lane) {
+		for (unsigned char b : boundary_bytes) {
+			std::string s(16, 'A');
+			s[lane] = static_cast<char>(b);
+			const size_t expected_width = 15 + ((b >= 0x20 and b <= 0x7E) ? 1 : (b >= 0x80 ? 1 : 0));
+			EXPECT_EQ(Tools::wide_ulen(s), expected_width);
+			EXPECT_EQ(Tools::uresize(s, expected_width, true), s);
+		}
+	}
+
+	// Adjacent lane borrow/carry check (0x00 next to 0x20, 0x1F next to 0x20, 0x7E next to 0x7F)
+	EXPECT_EQ(Tools::wide_ulen(std::string_view("\x00\x20\x20\x20\x20\x20\x20\x20", 8)), 7U);
+	EXPECT_EQ(Tools::wide_ulen(std::string_view("\x1F\x20\x20\x20\x20\x20\x20\x20", 8)), 7U);
+	EXPECT_EQ(Tools::wide_ulen(std::string_view("\x7E\x7F\x7E\x7E\x7E\x7E\x7E\x7E", 8)), 7U);
+	EXPECT_EQ(Tools::wide_ulen(std::string_view("\x20\x20\x20\x20\x20\x20\x20\x7E", 8)), 8U);
+
+	// Word-size boundaries (7, 8, 9, 15, 16, 17, 24 bytes) and ASCII runs following CJK
+	for (size_t n : {size_t(7), size_t(8), size_t(9), size_t(15), size_t(16), size_t(17), size_t(24)}) {
+		const std::string ascii(n, 'x');
+		EXPECT_EQ(Tools::wide_ulen(ascii), n);
+		EXPECT_EQ(Tools::uresize(ascii, n, true), ascii);
+		EXPECT_EQ(Tools::uresize(ascii, n - 1, true), std::string(n - 1, 'x'));
+	}
+
+	// ASCII runs before and after CJK characters
+	const std::string mixed = "0123456789abcdef日本0123456789abcdef";
+	EXPECT_EQ(Tools::wide_ulen(mixed), 36U);
+	EXPECT_EQ(Tools::uresize(mixed, 17, true), "0123456789abcdef");
+	EXPECT_EQ(Tools::uresize(mixed, 18, true), "0123456789abcdef日");
+	EXPECT_EQ(Tools::uresize(mixed, 28, true), "0123456789abcdef日本01234567");
+	// Very large len must not overflow width + 8
+	EXPECT_EQ(Tools::uresize(mixed, std::numeric_limits<size_t>::max(), true), mixed);
 }
