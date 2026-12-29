@@ -26,6 +26,7 @@ tab-size = 4
 #include <string_view>
 #include <utility>
 #include <cstdlib>
+#include <cstring>
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -271,6 +272,19 @@ namespace Tools {
 				return (cp >= 0x20 and cp <= 0x7E) ? 1 : 0;
 			return static_cast<size_t>(widechar_wcwidth(cp));
 		}
+
+		//* Return true iff all 8 bytes of word are printable ASCII (0x20..0x7E).
+		//* For each byte b < 0x80 (enforced by word & high):
+		//*   - (word - lo) sets bit 7 in the lowest lane with b < 0x20 (borrows), and
+		//*     clears bit 7 with zero cross-lane borrow when all bytes satisfy b >= 0x20.
+		//*   - (word + hi) sets bit 7 iff b == 0x7F, with zero carry across lanes.
+		//* Exact over all 2^64 inputs and independent of host endianness.
+		constexpr bool all_printable_ascii_u64(const uint64_t word) noexcept {
+			constexpr uint64_t high = 0x8080808080808080ULL;
+			constexpr uint64_t lo = 0x2020202020202020ULL;
+			constexpr uint64_t hi = 0x0101010101010101ULL;
+			return ((word | (word - lo) | (word + hi)) & high) == 0;
+		}
 	}
 
 	string replace_ascii_control(string str, const char replacement) {
@@ -282,9 +296,34 @@ namespace Tools {
 	}
 
 	size_t wide_ulen(const std::string_view str) {
+		const char* data = str.data();
+		const size_t n = str.size();
 		size_t chars = 0;
 		size_t pos = 0;
-		while (pos < str.size()) {
+		while (pos < n) {
+			const unsigned char b = static_cast<unsigned char>(data[pos]);
+			if (b < 0x80) {
+				if (pos + 8 <= n) {
+					size_t p = pos;
+					do {
+						uint64_t word;
+						std::memcpy(&word, data + p, sizeof(word));
+						if (not all_printable_ascii_u64(word))
+							break;
+						chars += 8;
+						p += 8;
+					} while (p + 8 <= n);
+					pos = p;
+					if (pos >= n)
+						break;
+				}
+				const unsigned char c = static_cast<unsigned char>(data[pos]);
+				if (c < 0x80) {
+					chars += (c >= 0x20 and c <= 0x7E) ? 1 : 0;
+					pos += 1;
+					continue;
+				}
+			}
 			chars += utf8_codepoint_width(decode_utf8_codepoint(str, pos));
 		}
 		return chars;
@@ -304,14 +343,49 @@ namespace Tools {
 		if (len < 1 or str.empty())
 			return "";
 
+		bool truncated = false;
 		if (wide) {
+			const char* data = str.data();
+			const size_t n = str.size();
 			size_t width = 0;
 			size_t pos = 0;
-			while (pos < str.size()) {
+			while (pos < n) {
+				const unsigned char b = static_cast<unsigned char>(data[pos]);
+				if (b < 0x80) {
+					if (pos + 8 <= n and len - width >= 8) {
+						size_t p = pos;
+						size_t w = width;
+						do {
+							uint64_t word;
+							std::memcpy(&word, data + p, sizeof(word));
+							if (not all_printable_ascii_u64(word))
+								break;
+							w += 8;
+							p += 8;
+						} while (p + 8 <= n and len - w >= 8);
+						pos = p;
+						width = w;
+						if (pos >= n)
+							break;
+					}
+					const unsigned char c = static_cast<unsigned char>(data[pos]);
+					if (c < 0x80) {
+						const size_t char_width = (c >= 0x20 and c <= 0x7E) ? 1 : 0;
+						if (char_width > len - width) {
+							str.resize(pos);
+							truncated = true;
+							break;
+						}
+						width += char_width;
+						pos += 1;
+						continue;
+					}
+				}
 				const size_t char_start = pos;
 				const size_t char_width = utf8_codepoint_width(decode_utf8_codepoint(str, pos));
 				if (char_width > len - width) {
 					str.resize(char_start);
+					truncated = true;
 					break;
 				}
 				width += char_width;
@@ -322,11 +396,13 @@ namespace Tools {
 				if ((static_cast<unsigned char>(str.at(i)) & 0xC0) != 0x80) x++;
 				if (x >= len + 1) {
 					str.resize(i);
+					truncated = true;
 					break;
 				}
 			}
 		}
-		str.shrink_to_fit();
+		if (truncated)
+			str.shrink_to_fit();
 		return str;
 	}
 
